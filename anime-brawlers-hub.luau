@@ -25,6 +25,11 @@ local reveal = module("GachaRollVisual")
 local trialConfig = module("TrialConfig")
 local trialState: any = RS:WaitForChild("TrialState", 10)
 local trialRemote: any = remotes:WaitForChild("TrialAction", 10)
+local riftConfig = module("RiftConfig")
+local riftStarReveal = module("RiftStarReveal")
+local riftState: any = RS:WaitForChild("RiftState", 10)
+local riftRemote: any = remotes:WaitForChild("RiftAction", 10)
+local riftResultRemote: any = remotes:WaitForChild("RiftResult", 10)
 local snapshot: any = remotes.GetSnapshot:InvokeServer()
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 local window = Rayfield:CreateWindow({
@@ -37,7 +42,7 @@ local window = Rayfield:CreateWindow({
 })
 local hub: any = {Alive = true, Window = window, Controls = {}, Connections = {},
     Status = "Pronto", FarmStatus = "Desligado", AttackStatus = "Desligado", OpenStatus = "Desligado", Opens = 0,
-    Started = os.clock(), InitialYen = snapshot.Yen or 0, Errors = 0, TrialStatus = "Desligado"}
+    Started = os.clock(), InitialYen = snapshot.Yen or 0, Errors = 0, TrialStatus = "Desligado", RiftStatus = "Desligado"}
 env.AnimeBrawlersHub = hub
 local options: any = {
     farm = false, autoAttack = false, click = false, cps = 5, mode = "Menor vida", enemy = "Todos",
@@ -47,6 +52,7 @@ local options: any = {
     maxOpens = 0, stopRare = "Nao parar", pauseFull = true, openDelay = 5,
     walk = 20, customWalk = false,
     autoTrial = false, trialLead = 5, trialClick = true,
+    autoRift = false, riftClick = true, riftPriority = "Minions primeiro", riftWorlds = {},
     autoFuse = false, fuseTarget = nil, fuseRarities = {}, fuseShiny = false,
     fuseBatch = 20, fuseInterval = 5,
 }
@@ -86,11 +92,12 @@ local function stopMovement()
 end
 local function stopAll()
     setthreadidentity(8)
-    for _, key in ipairs({"farm", "autoAttack", "click", "autoOpen", "autoQuest", "autoEquip", "autoClaim", "autoTrial", "autoFuse"}) do
+    for _, key in ipairs({"farm", "autoAttack", "click", "autoOpen", "autoQuest", "autoEquip", "autoClaim", "autoTrial", "autoRift", "autoFuse"}) do
         options[key] = false
         if hub.Controls[key] then hub.Controls[key]:Set(false, true) end
     end
     if hub.Trial then hub.Trial:Cancel(false) end
+    if hub.Rift then hub.Rift:Cancel(false) end
     hub.ManualFuse = false
     hub.Target = nil
     hub.FarmStatus, hub.OpenStatus = "Desligado", "Desligado"
@@ -103,6 +110,7 @@ function hub.Cleanup()
     if not hub.Alive then return end
     stopAll()
     if hub.Trial then hub.Trial:Shutdown() end
+    if hub.Rift then hub.Rift:Shutdown() end
     if hub.EndTrialTouch then hub.EndTrialTouch() end
     hub.Alive = false
     for _, c in ipairs(connections) do c:Disconnect() end
@@ -121,7 +129,8 @@ local function toggle(tab, name, key, description)
             if key == "farm" or key == "autoAttack" then
                 setthreadidentity(8)
                 hub.Target = nil
-                if not hub.Trial or not hub.Trial:IsBusy() then send("Retreat"); stopMovement() end
+                local busy = (hub.Trial and hub.Trial:IsBusy()) or (hub.Rift and hub.Rift:IsBusy())
+                if not busy then send("Retreat"); stopMovement() end
                 if value then
                     local other = if key == "farm" then "autoAttack" else "farm"
                     options[other] = false
@@ -132,6 +141,7 @@ local function toggle(tab, name, key, description)
             end
             if key == "autoOpen" and value then hub.OpenStart = hub.Opens end
             if key == "autoTrial" and not value and hub.Trial then hub.Trial:Cancel(true) end
+            if key == "autoRift" and not value and hub.Rift then hub.Rift:Cancel(true) end
         end})
     hub.Controls[key] = control
     return control
@@ -316,6 +326,259 @@ local function createTrialController(io)
 end
 -- END TRIAL CONTROLLER
 
+-- BEGIN RIFT CONTROLLER
+local function formatDuration(seconds)
+    local s = math.max(0, math.ceil(tonumber(seconds) or 0))
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    local r = s % 60
+    if h > 0 then
+        return string.format("%dh %02dm %02ds", h, m, r)
+    elseif m > 0 then
+        return string.format("%dm %02ds", m, r)
+    end
+    return tostring(r) .. "s"
+end
+
+local function createRiftController(io)
+    local c: any = {Phase="Idle", Status="Desligado", Context=nil, Result=nil,
+        Attempted=nil, NextRequest=0, Requested=false, Resume=true, RunId=nil,
+        RiftWorld=nil, Closed=false, JoinError=nil}
+    function c:IsBusy() return self.Phase~="Idle" end
+    function c:Request() self.Requested=true end
+    function c:OnAction(kind, ok, message, id)
+        if not self.Context then return end
+        if kind == "JoinResult" and (not id or not self.RunId or id == self.RunId) then
+            if ok then
+                self.JoinError = nil
+                io.log("Rift: entrada confirmada.")
+            else
+                self.JoinError = tostring(message or "Entrada recusada")
+                io.log("Rift: " .. self.JoinError)
+            end
+        elseif kind == "LeaveResult" and (not id or not self.RunId or id == self.RunId) then
+            if ok then io.log("Rift: saida confirmada.") end
+        end
+    end
+    function c:OnResult(payload)
+        if type(payload) ~= "table" then return end
+        if not self.Context then return end
+        if self.RunId and payload.Id and payload.Id ~= self.RunId then return end
+        self.Result = payload
+    end
+    function c:Cancel(resume)
+        self.Requested = false
+        if not self.Context then return end
+        self.Resume = resume == true
+        if self.Phase ~= "Returning" and self.Phase ~= "Restoring" then
+            self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            io.pause()
+        end
+    end
+    function c:Shutdown()
+        if self.Context then io.exit(self.Context, self.RiftWorld, self.RunId, self.Result ~= nil) end
+        self.Closed = true
+    end
+    function c:Step(v)
+        if self.Closed then return end
+        local now = v.Clock
+        local inside = v.Active ~= nil and v.Active ~= ""
+        local portalOpen = v.ServerState == "FORMING" and type(v.RiftId) == "string" and v.RiftId ~= ""
+            and v.Time < (v.PortalClosesAt or 0)
+        if self.Phase == "Idle" then
+            if not v.Enabled and not self.Requested then self.Status = "Desligado"; return end
+            if v.OtherEvent or v.Loading or v.Dead or v.RewardInProgress then
+                if v.RewardInProgress and io.dismissReward then io.dismissReward(now) end
+                self.Status = v.RewardInProgress and "Fechando recompensa do Rift" or "Aguardando personagem / outro evento"
+                return
+            end
+            if not inside then
+                if not portalOpen then
+                    if self.Requested then
+                        self.Requested = false
+                        io.log("Rift: nenhum portal aberto no momento.")
+                    end
+                    local nextIn = (v.NextAt or v.Time) - v.Time
+                    local worldLabel = v.RiftWorldName and (" (" .. tostring(v.RiftWorldName) .. ")") or ""
+                    self.Status = "Proximo Rift em " .. formatDuration(nextIn) .. worldLabel
+                    return
+                end
+                if not self.Requested and v.RiftId == self.Attempted then
+                    self.Status = "Rift atual ja finalizado; aguardando proximo"
+                    return
+                end
+                if not self.Requested and not v.WorldAllowed then
+                    self.Status = "Rift em " .. tostring(v.RiftWorldName or v.RiftWorld) .. " (filtrado)"
+                    return
+                end
+                if (v.UnlockedWorld or 1) < (v.RiftWorld or 1) then
+                    if self.Requested then
+                        self.Requested = false
+                        io.log("Rift: ilha " .. tostring(v.RiftWorldName or v.RiftWorld) .. " ainda bloqueada.")
+                    end
+                    self.Status = "Ilha do Rift bloqueada (" .. tostring(v.RiftWorldName or v.RiftWorld) .. ")"
+                    return
+                end
+            end
+            local context = io.capture()
+            if not context then self.Status = "Aguardando posicao de retorno"; return end
+            self.Context = context; self.Result = nil; self.JoinError = nil
+            self.RunId = inside and v.Active or v.RiftId
+            self.RiftWorld = v.RiftWorld or context.World
+            self.Attempted = self.RunId; self.Resume = true; self.Requested = false
+            self.Deadline = now + 30; self.NextRequest = 0; self.EmptySince = nil
+            self.ReturnWarning = nil; self.ResultAt = nil
+            if inside then
+                if v.ServerState == "FORMING" then self.Phase = "Lobby"
+                elseif v.ServerState == "PREPARING" then self.Phase = "Preparing"
+                else self.Phase = "Running" end
+            elseif v.World ~= self.RiftWorld then
+                self.Phase = "Traveling"
+            else
+                self.Phase = "Joining"
+            end
+            io.pause()
+            io.log("Rift: farm pausado; retorno salvo na ilha " .. tostring(context.World))
+        end
+        if self.Phase == "Traveling" then
+            self.Status = "Viajando para " .. tostring(v.RiftWorldName or ("Ilha " .. tostring(self.RiftWorld)))
+            if inside then
+                self.Phase = v.ServerState == "FORMING" and "Lobby" or "Running"; self.EmptySince = nil
+            elseif not portalOpen then
+                io.log("Rift: portal fechou durante a viagem; restaurando farm")
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            elseif v.World == self.RiftWorld and not v.Loading then
+                self.Phase = "Joining"; self.Deadline = now + 25; self.NextRequest = 0
+            elseif now >= self.Deadline then
+                io.log("Rift: viagem nao confirmada; restaurando farm")
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            elseif now >= self.NextRequest then
+                self.NextRequest = now + 4
+                io.travel(self.RiftWorld)
+            end
+        end
+        if self.Phase == "Joining" then
+            self.Status = "Entrando no portal do Rift"
+            if inside then
+                self.RunId = v.Active
+                self.Phase = v.ServerState == "FORMING" and "Lobby" or "Running"
+                self.EmptySince = nil
+                io.log("Rift: dentro da arena (" .. tostring(v.RiftWorldName or self.RiftWorld) .. ")")
+            elseif not portalOpen then
+                io.log("Rift: portal fechou antes da entrada; restaurando farm")
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            elseif v.World ~= self.RiftWorld then
+                self.Phase = "Traveling"; self.Deadline = now + 25; self.NextRequest = 0
+            elseif now >= self.Deadline then
+                io.log("Rift: entrada nao confirmada; restaurando farm")
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            elseif now >= self.NextRequest then
+                self.NextRequest = now + 3
+                io.enter(self.RiftWorld, self.RunId)
+            end
+        end
+        if self.Phase == "Lobby" then
+            local rem = math.max(0, math.ceil((v.PortalClosesAt or v.Time) - v.Time))
+            self.Status = "No Rift, aguardando inicio (" .. formatDuration(rem) .. ")"
+            if v.ServerState == "ACTIVE" then
+                self.Phase = "Running"
+                io.log("Rift iniciado: " .. tostring(v.BossName or self.RunId))
+            elseif v.ServerState == "PREPARING" then
+                self.Phase = "Preparing"
+            elseif not inside then
+                self.EmptySince = self.EmptySince or now
+                if now - self.EmptySince >= 2 then
+                    self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+                end
+            else
+                self.EmptySince = nil
+            end
+        end
+        if self.Phase == "Preparing" then
+            self.Status = "Rift preparando inimigos..."
+            if self.Result or (not inside and v.ServerState == "WAITING") then
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0; self.ResultAt = now
+                io.pause()
+            elseif v.ServerState == "ACTIVE" then
+                self.Phase = "Running"
+                io.log("Rift ativo: combatendo " .. tostring(v.BossName or "Boss"))
+            elseif not inside then
+                self.EmptySince = self.EmptySince or now
+                if now - self.EmptySince >= 2 then
+                    self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+                end
+            else
+                self.EmptySince = nil
+            end
+        end
+        if self.Phase == "Running" then
+            self.RunId = self.RunId or v.Active
+            if self.Result or not inside or v.ServerState == "WAITING" then
+                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+                self.ResultAt = now
+                io.pause()
+                if self.Result then
+                    local summary = self.Result.Success and "vitoria" or "derrota"
+                    if self.Result.Success and self.Result.Amount then
+                        summary = summary .. " (+" .. tostring(self.Result.Amount) .. " " .. tostring(self.Result.Item or "crystals") .. ")"
+                    end
+                    if self.Result.Fighter and self.Result.Fighter.Name then
+                        summary = summary .. " | Drop: " .. tostring(self.Result.Fighter.Name) .. (self.Result.Fighter.Shiny and " SHINY" or "")
+                    end
+                    io.log("Rift encerrado: " .. summary)
+                else
+                    io.log("Rift encerrado")
+                end
+            elseif v.Dead or v.Loading then
+                self.Status = "Rift: aguardando personagem"
+            else
+                self.Status = io.combat(v) or ("Rift: " .. tostring(v.BossName or "combatendo"))
+            end
+        end
+        if self.Phase == "Returning" then
+            self.Deadline = self.Deadline or now + 60
+            if v.RewardInProgress then
+                self.Status = "Fechando tela de recompensa do Rift"
+                if io.dismissReward then io.dismissReward(now) end
+                return
+            end
+            self.Status = "Voltando ao farm anterior"
+            if not inside and v.World == self.Context.World and not v.Loading then
+                self.Phase = "Restoring"; self.RestoreAt = now + 1; self.StableAt = nil; self.NextRequest = 0
+            elseif now >= self.NextRequest and (not self.ResultAt or now - self.ResultAt >= 2) then
+                self.NextRequest = now + 4
+                io.exit(self.Context, self.RiftWorld, self.RunId, self.Result ~= nil)
+            end
+            if now >= self.Deadline and self.Phase == "Returning" then
+                self.Status = "Retorno nao confirmado; farm permanece pausado"
+                if not self.ReturnWarning then self.ReturnWarning = true; io.log(self.Status) end
+            end
+        end
+        if self.Phase == "Restoring" then
+            self.Status = "Restaurando posicao e farm"
+            if inside or v.World ~= self.Context.World then
+                self.Phase = "Returning"; self.NextRequest = 0; self.Deadline = nil; return
+            end
+            if v.Dead or v.Loading or v.RewardInProgress or now < self.RestoreAt then return end
+            if io.atOrigin(self.Context) then
+                self.StableAt = self.StableAt or now
+                if now - self.StableAt >= 1 then
+                    local context = self.Context
+                    self.Context = nil; self.Phase = "Idle"; self.RunId = nil; self.RiftWorld = nil
+                    self.Result = nil; self.ReturnWarning = nil; self.ResultAt = nil
+                    self.EmptySince = nil; self.JoinError = nil
+                    io.resume(context, self.Resume)
+                    self.Status = self.Resume and "Farm anterior retomado" or "Parado pelo usuario"
+                end
+            elseif now >= self.NextRequest then
+                self.StableAt = nil; self.NextRequest = now + 1; io.restore(self.Context)
+            end
+        end
+    end
+    return c
+end
+-- END RIFT CONTROLLER
+
 local home = window:CreateTab({name = "Inicio"})
 local status = home:CreateText({name = "Sessao ao vivo", text = "Carregando..."})
 local activity = home:CreateText({name = "Atividade", text = ""})
@@ -383,6 +646,33 @@ button(trialTab, "Sair da trial e retomar farm", function()
     if hub.Trial then hub.Trial:Cancel(true) end
 end)
 trialTab:CreateText({name = "Retorno automatico", text = "As opcoes do farm e auto open ficam preservadas. Ao terminar ou perder, a automacao confirma a saida, volta a ilha e a posicao salvas e retoma o que estava ligado. F8 cancela a retomada. A vitoria depende do dano da equipe."})
+
+local riftTab = window:CreateTab({name = "Auto Rift"})
+local riftWorldOptions, riftWorldIdByLabel = {}, {}
+for _, def in ipairs(riftConfig.Definitions or {}) do
+    if type(def) == "table" and def.World then
+        local label = tostring(def.World) .. " - " .. tostring(def.WorldName or ("Ilha " .. tostring(def.World)))
+        table.insert(riftWorldOptions, label)
+        riftWorldIdByLabel[label] = def.World
+    end
+end
+options.riftWorlds = table.clone(riftWorldOptions)
+toggle(riftTab, "Entrar e fazer rift automaticamente", "autoRift", "Pausa o farm quando um Rift abre, viaja ate a ilha, entra pelo portal, combate e retorna a ilha e posicao anteriores.")
+hub.Controls.riftWorlds = riftTab:CreateDropdown({name = "Ilhas de Rift permitidas",
+    options = riftWorldOptions, multiSelect = true, value = table.clone(riftWorldOptions),
+    flag = "ABR_riftWorlds", callback = function(values)
+        options.riftWorlds = table.clone(values)
+    end})
+dropdown(riftTab, "Prioridade de alvo no Rift", "riftPriority", {"Minions primeiro", "Boss primeiro", "Menor vida"})
+toggle(riftTab, "Cliques de dano durante o Rift", "riftClick", "Usa o limite de cliques por segundo da aba Autofarm.")
+local riftText = riftTab:CreateText({name = "Rift ao vivo", text = "Desligado"})
+button(riftTab, "Entrar no Rift agora", function() if hub.Rift then hub.Rift:Request() end end,
+    "Se houver um portal de Rift aberto, pausa o farm, viaja ate a ilha e entra imediatamente.")
+button(riftTab, "Sair do Rift e retomar farm", function()
+    options.autoRift = false; hub.Controls.autoRift:Set(false, true)
+    if hub.Rift then hub.Rift:Cancel(true) end
+end)
+riftTab:CreateText({name = "Retorno automatico", text = "As opcoes do farm e auto open ficam preservadas. A automacao aguarda a tela de recompensa do Rift, volta a ilha e a posicao salvas e retoma o que estava ligado. Requer a ilha do Rift desbloqueada. F8 cancela a retomada."})
 
 local openTab = window:CreateTab({name = "Auto Open"})
 toggle(openTab, "Abrir estrelas automaticamente", "autoOpen", "Aguarda saldo, espaco e o fim da animacao antes da proxima abertura.")
@@ -691,7 +981,7 @@ button(fuseTab, "Atualizar inventario", function()
     end)
 end)
 button(fuseTab, "Fundir um lote agora", function()
-    if hub.Trial and hub.Trial:IsBusy() then notify("Aguarde a saida da trial"); return end
+    if (hub.Trial and hub.Trial:IsBusy()) or (hub.Rift and hub.Rift:IsBusy()) then notify("Aguarde a saida da trial/rift"); return end
     local plan = hub.Fuse:Plan(fuseView(os.clock(), false))
     if not plan.Target or #plan.UIDs == 0 then notify(plan.Status); return end
     hub.ManualFuse = true
@@ -859,7 +1149,7 @@ local function trialView(now)
         Loading=player:GetAttribute("InitialLoading")==true,
         Dead=not humanoid() or humanoid().Health<=0,
         OtherEvent=player:GetAttribute("ActiveCastleId")~=nil or player:GetAttribute("ActiveRiftId")~=nil
-            or player:GetAttribute("ActiveRaidId")~=nil}
+            or player:GetAttribute("ActiveRaidId")~=nil or (hub.Rift~=nil and hub.Rift:IsBusy())}
 end
 local function trialAlive(n,run,room)
     return n:IsA("Model") and n:GetAttribute("IsGameNPC")==true and n:GetAttribute("TrialId")==run
@@ -1006,11 +1296,259 @@ hub.EndTrialTouch=function()
     end
     lastTrialTouch=nil
 end
+local function insideRift()
+    local id = player:GetAttribute("ActiveRiftId")
+    return type(id) == "string" and id ~= ""
+end
+local riftNextAttack, riftNextMove, riftNextClick = 0, 0, 0
+local riftTarget: any = nil
+local riftNextDismiss, riftCloseSeenAt = 0, nil
+local function invokeActivated(button)
+    if not button or typeof(getconnections) ~= "function" then return false end
+    local fired = false
+    for _, conn in ipairs(getconnections(button.Activated)) do
+        if type(conn.Function) == "function" then
+            pcall(conn.Function)
+            fired = true
+        end
+    end
+    return fired
+end
+local function dismissRiftReward(now)
+    if now < riftNextDismiss then return end
+    riftNextDismiss = now + 0.5
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return end
+    local revealUI = pg:FindFirstChild("RiftStarRevealUI")
+    if revealUI and revealUI:GetAttribute("CloseAvailable") == true then
+        riftCloseSeenAt = riftCloseSeenAt or now
+        local closeBtn = revealUI:FindFirstChild("CloseRiftResult", true)
+        if closeBtn and closeBtn:IsA("GuiButton") then
+            invokeActivated(closeBtn)
+        end
+        if now - riftCloseSeenAt >= 2 and riftStarReveal and riftStarReveal.IsPlaying and riftStarReveal.IsPlaying() then
+            pcall(riftStarReveal.Cancel)
+            riftCloseSeenAt = nil
+        end
+        return
+    else
+        riftCloseSeenAt = nil
+    end
+    local resultUI = pg:FindFirstChild("RiftResultScreen")
+    if resultUI and resultUI:IsA("ScreenGui") and resultUI.Enabled then
+        local blackout = resultUI:FindFirstChild("Blackout")
+        if blackout and blackout:IsA("GuiButton") then
+            invokeActivated(blackout)
+        end
+    end
+end
+local function riftWorldAllowed(worldId)
+    local list = options.riftWorlds
+    if type(list) ~= "table" or #list == 0 then return true end
+    for _, label in ipairs(list) do
+        if riftWorldIdByLabel[label] == worldId then return true end
+    end
+    return false
+end
+local function riftEntranceCanvas(worldId)
+    local def = worldId and riftConfig.ForWorld and riftConfig.ForWorld(worldId)
+    if not def then return nil end
+    local entranceMap = workspace:FindFirstChild(def.EntranceMap)
+    local entranceFolder = entranceMap and entranceMap:FindFirstChild(def.EntranceFolder)
+    local visual = entranceFolder and entranceFolder:FindFirstChild(def.EntranceVisual or "VacuumRiftVisual")
+    local canvas = visual and visual:FindFirstChild("FlatRiftCanvas")
+    return (canvas and canvas:IsA("BasePart")) and canvas or nil
+end
+local function riftExitCanvas(worldId)
+    local def = worldId and riftConfig.ForWorld and riftConfig.ForWorld(worldId)
+    if not def then return nil end
+    local maps = workspace:FindFirstChild("Rifts Maps")
+    local map = maps and maps:FindFirstChild(def.MapName)
+    local visual = map and map:FindFirstChild("RiftExitVisual")
+    local canvas = visual and visual:FindFirstChild("FlatRiftCanvas")
+    return (canvas and canvas:IsA("BasePart")) and canvas or nil
+end
+local function riftView(now)
+    local riftWorld = riftState and riftState:GetAttribute("World")
+    local transitionUI = player.PlayerGui:FindFirstChild("IslandTransitionUI")
+    local transitionPhase = transitionUI and transitionUI:GetAttribute("Phase")
+    local transitioning = transitionPhase ~= nil and transitionPhase ~= "Idle"
+    return {
+        Clock = now,
+        Time = workspace:GetServerTimeNow(),
+        Enabled = options.autoRift,
+        ServerState = riftState and riftState:GetAttribute("State") or "WAITING",
+        RiftId = riftState and riftState:GetAttribute("RiftId") or "",
+        RiftWorld = riftWorld,
+        RiftWorldName = riftState and riftState:GetAttribute("WorldName"),
+        BossName = riftState and riftState:GetAttribute("BossName"),
+        EnemiesLeft = riftState and riftState:GetAttribute("EnemiesLeft") or 0,
+        NextAt = riftState and riftState:GetAttribute("NextAt"),
+        PortalClosesAt = riftState and riftState:GetAttribute("PortalClosesAt") or 0,
+        EndsAt = riftState and riftState:GetAttribute("EndsAt") or 0,
+        Active = player:GetAttribute("ActiveRiftId"),
+        World = player:GetAttribute("CurrentWorld") or 1,
+        UnlockedWorld = snapshot.World or 1,
+        WorldAllowed = riftWorldAllowed(riftWorld),
+        Loading = player:GetAttribute("InitialLoading") == true or transitioning,
+        RewardInProgress = player:GetAttribute("RiftRewardInProgress") == true,
+        Dead = not humanoid() or humanoid().Health <= 0,
+        OtherEvent = player:GetAttribute("ActiveCastleId") ~= nil
+            or player:GetAttribute("ActiveTrialId") ~= nil
+            or player:GetAttribute("InTrialLobby") == true
+            or player:GetAttribute("ActiveRaidId") ~= nil
+            or (hub.Trial ~= nil and hub.Trial:IsBusy()),
+    }
+end
+local function riftAlive(n, run)
+    return n:IsA("Model") and n:GetAttribute("IsGameNPC") == true
+        and n:GetAttribute("RiftId") == run
+        and (n:GetAttribute("Health") or 0) > 0
+        and n:GetAttribute("Defeated") ~= true
+        and n:GetAttribute("RiftPreparing") ~= true
+        and not n:GetAttribute("RaidInvulnerable")
+end
+local function formatCompactHp(value)
+    local v = tonumber(value) or 0
+    if v >= 1e9 then return string.format("%.2fB", v / 1e9) end
+    if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
+    if v >= 1e3 then return string.format("%.1fK", v / 1e3) end
+    return tostring(math.floor(v))
+end
+local function riftCombat(v)
+    local run = v.Active
+    local r = root()
+    if not r then return "Rift: aguardando personagem" end
+    local folder = workspace:FindFirstChild("LiveNPCs")
+    local priority = options.riftPriority or "Minions primeiro"
+    if not riftTarget or not riftTarget.Parent or not riftAlive(riftTarget, run) then
+        riftTarget = nil
+        local bestScore = math.huge
+        if folder then
+            for _, n in ipairs(folder:GetChildren()) do
+                if riftAlive(n, run) then
+                    local hp = n:GetAttribute("Health") or math.huge
+                    local isBoss = n:GetAttribute("IsBoss") == true or (v.BossName and n.Name == v.BossName)
+                    local score = hp
+                    if priority == "Minions primeiro" then
+                        score = (isBoss and 1e18 or 0) + hp
+                    elseif priority == "Boss primeiro" then
+                        score = (isBoss and 0 or 1e18) + hp
+                    end
+                    if score < bestScore then
+                        riftTarget = n
+                        bestScore = score
+                    end
+                end
+            end
+        end
+    end
+    if riftTarget then
+        local desiredDist = math.min(options.distance, 10)
+        if v.Clock >= riftNextMove and range.Distance(player, riftTarget) > desiredDist + 2 then
+            riftNextMove = v.Clock + 0.75
+            moveNear(riftTarget:GetPivot().Position + Vector3.new(0, 1, desiredDist), true)
+        end
+        if range.CanSelect(player, riftTarget) then
+            local combat = player:FindFirstChild("CombatTarget")
+            if v.Clock >= riftNextAttack and (not combat or (combat :: any).Value ~= riftTarget) then
+                riftNextAttack = v.Clock + 0.75
+                send("AttackTarget", riftTarget)
+            end
+            if options.riftClick and v.Clock >= riftNextClick then
+                riftNextClick = v.Clock + 1 / math.clamp(options.cps, 1, 6)
+                send("DPC")
+            end
+        end
+        return riftTarget.Name .. " | HP " .. formatCompactHp(riftTarget:GetAttribute("Health") or 0)
+            .. " | Restantes: " .. tostring(v.EnemiesLeft or 0)
+    end
+    return "Rift: aguardando inimigos (" .. tostring(v.BossName or "Boss") .. ")"
+end
+local function pauseForRift()
+    hub.Target = nil; riftTarget = nil; hub.OpenReady = false; hub.ManualOpen = false
+    send("Retreat"); stopMovement()
+end
+hub.Rift = createRiftController({
+    capture = function()
+        local r = root()
+        if insideRift() then return hub.LastOverworld end
+        if not r then return nil end
+        return {World = player:GetAttribute("CurrentWorld") or 1, Position = r.CFrame, Options = table.clone(options)}
+    end,
+    pause = pauseForRift,
+    travel = function(worldId) send("Travel", worldId) end,
+    enter = function(worldId, riftId)
+        local canvas = riftEntranceCanvas(worldId)
+        if canvas then
+            moveNear(canvas.Position + Vector3.new(0, 3, 0), true)
+        end
+        if riftRemote and riftId and riftId ~= "" then
+            task.delay(0.25, function()
+                if hub.Alive and hub.Rift and hub.Rift.Phase == "Joining" and hub.Rift.RunId == riftId then
+                    riftRemote:FireServer("Join", riftId)
+                end
+            end)
+        end
+    end,
+    exit = function(context, riftWorld, riftId, hasResult)
+        if insideRift() then
+            local canvas = riftExitCanvas(riftWorld or (riftState and riftState:GetAttribute("World")))
+            if canvas then
+                moveNear(canvas.Position + Vector3.new(0, 3, 0), true)
+            end
+            local activeId = player:GetAttribute("ActiveRiftId") or riftId
+            if riftRemote and type(activeId) == "string" and activeId ~= "" then
+                riftRemote:FireServer("Leave", activeId)
+            end
+            if not hasResult then
+                send("Travel", context.World)
+                return
+            end
+        end
+        send("Travel", context.World)
+    end,
+    restore = function(context)
+        local r = root()
+        if r then r.CFrame = context.Position; r.AssemblyLinearVelocity = Vector3.zero end
+    end,
+    atOrigin = function(context)
+        local r = root()
+        return r and (r.Position - context.Position.Position).Magnitude < 8
+    end,
+    resume = function(context, resume)
+        riftTarget = nil; hub.Target = nil; hub.LastRiftReturn = context
+        if not resume then
+            for _, key in ipairs({"farm", "autoAttack", "click", "autoOpen", "autoQuest", "autoEquip", "autoClaim", "autoFuse"}) do
+                options[key] = false
+                if hub.Controls[key] then hub.Controls[key]:Set(false, true) end
+            end
+        end
+        log:Append(resume and "Rift: ilha e posicao restauradas; farm retomado." or "Rift: retorno concluido, automacoes paradas.")
+    end,
+    combat = riftCombat,
+    dismissReward = dismissRiftReward,
+    log = function(message) log:Append(message) end,
+})
+if riftRemote then
+    connect(riftRemote.OnClientEvent, function(kind, ok, message, id) hub.Rift:OnAction(kind, ok, message, id) end)
+end
+if riftResultRemote then
+    connect(riftResultRemote.OnClientEvent, function(payload) hub.Rift:OnResult(payload) end)
+end
+hub.RiftView = riftView
+local function riftStep(now)
+    if not insideTrial() and not hub.Trial:IsBusy() and not insideRift() and not hub.Rift:IsBusy() and root() then
+        hub.LastOverworld = {World = player:GetAttribute("CurrentWorld") or 1, Position = root().CFrame, Options = table.clone(options)}
+    end
+    hub.Rift:Step(riftView(now))
+    hub.RiftStatus = hub.Rift.Status
+end
 local function trialStep(now)
     if lastTrialTouch and now>=lastTrialTouch.Until then
         hub.EndTrialTouch()
     end
-    if not insideTrial() and not hub.Trial:IsBusy() and root() then
+    if not insideTrial() and not hub.Trial:IsBusy() and not insideRift() and not hub.Rift:IsBusy() and root() then
         hub.LastOverworld={World=player:GetAttribute("CurrentWorld") or 1,Position=root().CFrame,Options=table.clone(options)}
     end
     hub.Trial:Step(trialView(now))
@@ -1173,11 +1711,27 @@ local function refreshStatus()
     setthreadidentity(8)
     questConsole:Set(table.concat(lines, "\n"))
     trialText:Set("Estado: "..tostring(hub.Trial.Phase).."\n"..hub.TrialStatus.."\nSala: "..tostring(player:GetAttribute("TrialRoom") or "-").."\nFarm anterior preservado: "..(hub.Trial.Context and "Sim" or "Aguardando entrada"))
+    local rState = riftState and riftState:GetAttribute("State") or "WAITING"
+    local rWorldName = riftState and riftState:GetAttribute("WorldName") or "-"
+    local rBossName = riftState and riftState:GetAttribute("BossName") or "-"
+    local serverNow = workspace:GetServerTimeNow()
+    local rTimerLine = "Proximo Rift: " .. formatDuration((riftState and riftState:GetAttribute("NextAt") or serverNow) - serverNow)
+    if rState == "FORMING" then
+        rTimerLine = "Portal fecha em: " .. formatDuration((riftState:GetAttribute("PortalClosesAt") or serverNow) - serverNow)
+    elseif rState == "ACTIVE" then
+        rTimerLine = "Tempo restante: " .. formatDuration((riftState:GetAttribute("EndsAt") or serverNow) - serverNow)
+    elseif rState == "PREPARING" then
+        rTimerLine = "Preparando arena..."
+    end
+    riftText:Set("Estado: " .. tostring(hub.Rift.Phase) .. " (Servidor: " .. tostring(rState) .. ")\n"
+        .. hub.RiftStatus .. "\nIlha/Boss: " .. tostring(rWorldName) .. " | " .. tostring(rBossName)
+        .. "\n" .. rTimerLine
+        .. "\nFarm anterior preservado: " .. (hub.Rift.Context and "Sim" or "Aguardando entrada"))
     local rollBalance = policy.RollBalance(snapshot)
     setthreadidentity(8)
-    status:Set(string.format("Ilha: %s | Yen: %s | Yen para estrelas: %s\nInventario: %d/%d | Equipados: %s/%s\nAuto Attack: %s\nAutofarm: %s\nAuto open: %s\nTrial: %s\nBrawlers abertos nesta sessao: %d\nVariacao de Yen: %+d | Tempo: %ds\nParar tudo: F8 | Mostrar/esconder: Right Ctrl",
+    status:Set(string.format("Ilha: %s | Yen: %s | Yen para estrelas: %s\nInventario: %d/%d | Equipados: %s/%s\nAuto Attack: %s\nAutofarm: %s\nAuto open: %s\nTrial: %s\nRift: %s\nBrawlers abertos nesta sessao: %d\nVariacao de Yen: %+d | Tempo: %ds\nParar tudo: F8 | Mostrar/esconder: Right Ctrl",
         tostring(world), tostring(snapshot.Yen or 0), tostring(rollBalance), #inv, snapshot.Capacity or 100,
-        tostring(snapshot.EquippedCount or 0), tostring(snapshot.EquipCapacity or 3), hub.AttackStatus, hub.FarmStatus, hub.OpenStatus, hub.TrialStatus, hub.Opens,
+        tostring(snapshot.EquippedCount or 0), tostring(snapshot.EquipCapacity or 3), hub.AttackStatus, hub.FarmStatus, hub.OpenStatus, hub.TrialStatus, hub.RiftStatus, hub.Opens,
         (snapshot.Yen or 0) - hub.InitialYen, math.floor(os.clock() - hub.Started)))
 end
 local lastSlow, lastUI, lastEquip = 0, 0, 0
@@ -1192,17 +1746,21 @@ task.spawn(function()
                 if options.customWalk then h.WalkSpeed = options.walk end
             end
             trialStep(now)
-            local normal=not hub.Trial:IsBusy() and not insideTrial()
-            hub.Fuse:Step(fuseView(now, not normal or player:GetAttribute("InitialLoading") == true))
+            riftStep(now)
+            local riftBusy = hub.Rift:IsBusy() or insideRift()
+            local trialBusy = hub.Trial:IsBusy() or insideTrial()
+            local normal = not trialBusy and not riftBusy
+            hub.Fuse:Step(fuseView(now, not normal or player:GetAttribute("InitialLoading") == true or player:GetAttribute("RiftRewardInProgress") == true))
             hub.ManualFuse = false
             if normal then
                 openStep(now)
                 autoAttackStep(now)
                 farmStep(now)
             else
-                hub.FarmStatus=options.farm and "Pausado para trial" or "Desligado"
-                hub.AttackStatus=options.autoAttack and "Pausado para trial" or "Desligado"
-                hub.OpenStatus=options.autoOpen and "Pausado para trial" or "Desligado"
+                local pauseReason = riftBusy and "Pausado para rift" or "Pausado para trial"
+                hub.FarmStatus = options.farm and pauseReason or "Desligado"
+                hub.AttackStatus = options.autoAttack and pauseReason or "Desligado"
+                hub.OpenStatus = options.autoOpen and pauseReason or "Desligado"
             end
             if normal and options.click and now - lastClick >= 1 / options.cps then
                 local target = player:FindFirstChild("CombatTarget")
@@ -1233,5 +1791,5 @@ task.spawn(function()
 end)
 connect(player:GetAttributeChangedSignal("CurrentWorld"), function() hub.Target = nil; refreshEnemies() end)
 log:Append("Menu carregado. Ative as automacoes nas respectivas abas.")
-notify("Menu pronto. Auto Trial disponivel; F8 para parar tudo; Right Ctrl mostra/esconde.")
+notify("Menu pronto. Auto Trial e Auto Rift disponiveis; F8 para parar tudo; Right Ctrl mostra/esconde.")
 return "Anime Brawlers Hub carregado"
