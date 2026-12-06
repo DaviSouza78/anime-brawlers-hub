@@ -1227,23 +1227,27 @@ local function trialCombat(v,state)
     local floorReady=floor and floor:IsA("BasePart") and floor.CanCollide
     local folder=workspace:FindFirstChild("LiveNPCs")
     local hasAliveEnemy=false
-    if not trialTarget or not trialTarget.Parent or not trialAlive(trialTarget,run,room) or not range.CanSelect(player,trialTarget) then
-        trialTarget=nil
-        local nearest=math.huge
-        if folder then for _,n in ipairs(folder:GetChildren()) do
-            if trialAlive(n,run,room) then
-                hasAliveEnemy=true
-                if range.CanSelect(player,n) then
-                    local dist=range.Distance(player,n)
-                    if dist<nearest then trialTarget=n;nearest=dist end
+    if room>0 then
+        if not trialTarget or not trialTarget.Parent or not trialAlive(trialTarget,run,room) or not range.CanSelect(player,trialTarget) then
+            trialTarget=nil
+            local nearest=math.huge
+            if folder then for _,n in ipairs(folder:GetChildren()) do
+                if trialAlive(n,run,room) then
+                    hasAliveEnemy=true
+                    if range.CanSelect(player,n) then
+                        local dist=range.Distance(player,n)
+                        if dist<nearest then trialTarget=n;nearest=dist end
+                    end
                 end
-            end
-        end end
+            end end
+        else
+            hasAliveEnemy=true
+        end
     else
-        hasAliveEnemy=true
+        trialTarget=nil
     end
     if hasAliveEnemy then
-        if room>0 and floorReady then
+        if floorReady then
             local centerPos=floor.Position+Vector3.new(0,floor.Size.Y*0.5+4,0)
             if v.Clock>=trialNextMove and (r.Position-centerPos).Magnitude>6 then
                 trialNextMove=v.Clock+0.75
