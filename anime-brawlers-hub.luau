@@ -207,10 +207,40 @@ local function moveNear(position, teleport)
     end
     return true
 end
+local function isStarRolling()
+    return player:GetAttribute("StarDropAutoOpen") == true
+        or player:GetAttribute("StarDropInProgress") == true
+        or reveal.IsPlaying()
+end
+local function stepAwayFromStar()
+    local r = root()
+    if not r then return end
+    local minClear = math.max(36, (tonumber(config.Game and config.Game.StarCloseDistance) or 23) + 12)
+    local world = player:GetAttribute("CurrentWorld") or 1
+    local nearestPart, nearestDist = nil, math.huge
+    for _, s in pairs(stars) do
+        if s.world == world then
+            local p = starPart(s)
+            if p then
+                local d = (r.Position - p.Position).Magnitude
+                if d < nearestDist then
+                    nearestPart, nearestDist = p, d
+                end
+            end
+        end
+    end
+    if nearestPart and nearestDist < minClear then
+        local offset = Vector3.new(r.Position.X - nearestPart.Position.X, 0, r.Position.Z - nearestPart.Position.Z)
+        local dir = offset.Magnitude > 1 and offset.Unit or Vector3.new(1, 0, 0)
+        moveNear(Vector3.new(nearestPart.Position.X + dir.X * minClear, r.Position.Y + 2, nearestPart.Position.Z + dir.Z * minClear), true)
+    elseif isStarRolling() then
+        moveNear(r.Position + Vector3.new(minClear, 2, 0), true)
+    end
+end
 -- BEGIN TRIAL CONTROLLER: pure lifecycle, exercised by tests/trial-controller.spec.luau.
 local function createTrialController(io)
     local c: any = {Phase="Idle", Status="Desligado", Context=nil, Data=nil, Result=nil,
-        Attempted=nil, NextRequest=0, Requested=false, Resume=true, RunId=nil, Closed=false}
+        Attempted=nil, PendingCycle=nil, RetryAt=0, NextRequest=0, Requested=false, Resume=true, RunId=nil, Closed=false}
     function c:IsBusy() return self.Phase~="Idle" end
     function c:Request() self.Requested=true end
     function c:OnEvent(kind,payload)
@@ -248,26 +278,39 @@ local function createTrialController(io)
             local nextAt=v.NextAt
             local due=nextAt and v.Time>=nextAt-v.Lead and v.Time<=nextAt+v.Grace
             local cycle=recent and last or nextAt
-            if not inside and not self.Requested and (not (recent or due) or cycle==self.Attempted) then
+            if not inside and not self.Requested and (not (recent or due) or cycle==self.Attempted or now<(self.RetryAt or 0)) then
                 self.Status="Proxima trial em "..tostring(math.max(0,math.ceil((nextAt or v.Time)-v.Time))).."s"
                 return
             end
             local context=io.capture()
             if not context then self.Status="Aguardando posicao de retorno";return end
             self.Context=context; self.Result=nil; self.Data=nil; self.RunId=v.Active
-            self.Attempted=cycle; self.Resume=true; self.Requested=false
+            self.PendingCycle=cycle; self.Resume=true; self.Requested=false
+            if inside then self.Attempted=cycle end
             self.Phase=inside and (v.Active and "Running" or "Lobby") or "Joining"
-            self.Deadline=now+25; self.NextRequest=0; self.EmptySince=nil
+            self.Deadline=now+45; self.NextRequest=0; self.EmptySince=nil; self.WaitingStar=false
             io.pause();io.log("Trial: farm pausado; retorno salvo na ilha "..tostring(context.World))
         end
         if self.Phase=="Joining" then
-            self.Status="Entrando na trial"
             if inside then
-                self.Phase=v.Active and "Running" or "Lobby";self.EmptySince=nil
+                self.Attempted=self.PendingCycle or self.Attempted
+                self.Phase=v.Active and "Running" or "Lobby";self.EmptySince=nil;self.WaitingStar=false
             elseif now>=self.Deadline then
                 io.log("Trial: entrada nao confirmada; restaurando farm")
-                self.Phase="Returning";self.Deadline=nil;self.NextRequest=0
-            elseif now>=self.NextRequest then self.NextRequest=now+5;io.enter() end
+                self.RetryAt=now+5
+                self.Phase="Returning";self.Deadline=nil;self.NextRequest=0;self.WaitingStar=false
+            elseif v.StarRolling then
+                self.Status="Finalizando abertura de estrela antes da trial"
+                self.WaitingStar=true
+                if now>=self.NextRequest then
+                    self.NextRequest=now+1
+                    if io.clearStar then io.clearStar() end
+                end
+            else
+                self.Status="Entrando na trial"
+                if self.WaitingStar then self.WaitingStar=false; self.NextRequest=0 end
+                if now>=self.NextRequest then self.NextRequest=now+2;io.enter() end
+            end
         end
         if self.Phase=="Lobby" then
             self.Status="No lobby, aguardando inicio"
@@ -1150,6 +1193,7 @@ local function trialView(now)
         Active=player:GetAttribute("ActiveTrialId"),InLobby=player:GetAttribute("InTrialLobby")==true,
         Room=player:GetAttribute("TrialRoom"),World=player:GetAttribute("CurrentWorld") or 1,
         Loading=player:GetAttribute("InitialLoading")==true,
+        StarRolling=isStarRolling(),
         Dead=not humanoid() or humanoid().Health<=0,
         OtherEvent=player:GetAttribute("ActiveCastleId")~=nil or player:GetAttribute("ActiveRiftId")~=nil
             or player:GetAttribute("ActiveRaidId")~=nil or (hub.Rift~=nil and hub.Rift:IsBusy())}
@@ -1252,7 +1296,7 @@ local function trialCombat(v,state)
 end
 local function pauseForTrial()
     hub.Target=nil;trialTarget=nil;hub.OpenReady=false;hub.ManualOpen=false
-    send("Retreat");stopMovement()
+    send("Retreat");stopMovement();stepAwayFromStar()
 end
 hub.Trial=createTrialController({
     capture=function()
@@ -1262,6 +1306,7 @@ hub.Trial=createTrialController({
         return {World=player:GetAttribute("CurrentWorld") or 1,Position=r.CFrame,Options=table.clone(options)}
     end,
     pause=pauseForTrial,
+    clearStar=stepAwayFromStar,
     enter=function()trialRemote:FireServer("MenuEnter")end,
     exit=function(context,result)
         if result then trialRemote:FireServer("Return") end
@@ -1481,7 +1526,7 @@ local function riftCombat(v)
 end
 local function pauseForRift()
     hub.Target = nil; riftTarget = nil; hub.OpenReady = false; hub.ManualOpen = false
-    send("Retreat"); stopMovement()
+    send("Retreat"); stopMovement(); stepAwayFromStar()
 end
 hub.Rift = createRiftController({
     capture = function()
