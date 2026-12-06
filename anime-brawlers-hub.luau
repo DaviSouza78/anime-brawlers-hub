@@ -212,6 +212,19 @@ local function isStarRolling()
         or player:GetAttribute("StarDropInProgress") == true
         or reveal.IsPlaying()
 end
+local function isNearStar(world, pos)
+    if not pos then return false end
+    local maxDist = (tonumber(config.Game and config.Game.StarOpenDistance) or 18) + 4
+    for _, s in pairs(stars) do
+        if s.world == world then
+            local p = starPart(s)
+            if p and (pos - p.Position).Magnitude <= maxDist then
+                return true
+            end
+        end
+    end
+    return false
+end
 local function stepAwayFromStar()
     local r = root()
     if not r then return end
@@ -236,6 +249,59 @@ local function stepAwayFromStar()
     elseif isStarRolling() then
         moveNear(r.Position + Vector3.new(minClear, 2, 0), true)
     end
+end
+local function invokeActivated(button)
+    if not button or typeof(getconnections) ~= "function" then return false end
+    local fired = false
+    for _, conn in ipairs(getconnections(button.Activated)) do
+        if type(conn.Function) == "function" then
+            pcall(conn.Function)
+            fired = true
+        end
+    end
+    return fired
+end
+local function resumeNativeStarAuto(context)
+    if not context or not context.Position then return end
+    if options.autoOpen then return end
+    local shouldResume = context.WasNativeStarAuto
+        or (player:GetAttribute("Setting_ProximityRoll") == true and isNearStar(context.World, context.Position.Position))
+    if not shouldResume then return end
+    task.spawn(function()
+        setthreadidentity(8)
+        task.wait(0.6)
+        for attempt = 1, 4 do
+            if not hub.Alive or (hub.Trial and hub.Trial:IsBusy()) or (hub.Rift and hub.Rift:IsBusy()) then return end
+            if (player:GetAttribute("CurrentWorld") or 1) ~= context.World then return end
+            if player:GetAttribute("StarDropAutoOpen") == true then return end
+            if player:GetAttribute("GameMenuOpen") == true or player:GetAttribute("InitialLoading") == true then
+                task.wait(0.6)
+                continue
+            end
+            local pg = player:FindFirstChild("PlayerGui")
+            local starUI = pg and pg:FindFirstChild("StarDropUI")
+            local qBtn = starUI and starUI:FindFirstChild("QButton", true)
+            if qBtn and qBtn:IsA("GuiButton") then
+                invokeActivated(qBtn)
+                task.wait(0.6)
+                if player:GetAttribute("StarDropAutoOpen") == true then
+                    if hub.Log then hub.Log:Append("Auto-open nativo da estrela retomado.") end
+                    return
+                end
+            end
+            stepAwayFromStar()
+            task.wait(0.4)
+            local r = root()
+            if not hub.Alive or not r then return end
+            r.CFrame = context.Position
+            r.AssemblyLinearVelocity = Vector3.zero
+            task.wait(0.8)
+            if player:GetAttribute("StarDropAutoOpen") == true then
+                if hub.Log then hub.Log:Append("Auto-open nativo da estrela retomado.") end
+                return
+            end
+        end
+    end)
 end
 -- BEGIN TRIAL CONTROLLER: pure lifecycle, exercised by tests/trial-controller.spec.luau.
 local function createTrialController(io)
@@ -1307,7 +1373,8 @@ hub.Trial=createTrialController({
         local r=root()
         if insideTrial() then return hub.LastOverworld end
         if not r then return nil end
-        return {World=player:GetAttribute("CurrentWorld") or 1,Position=r.CFrame,Options=table.clone(options)}
+        return {World=player:GetAttribute("CurrentWorld") or 1,Position=r.CFrame,Options=table.clone(options),
+            WasNativeStarAuto=player:GetAttribute("StarDropAutoOpen")==true}
     end,
     pause=pauseForTrial,
     clearStar=stepAwayFromStar,
@@ -1345,6 +1412,8 @@ hub.Trial=createTrialController({
             for _,key in ipairs({"farm","autoAttack","click","autoOpen","autoQuest","autoEquip","autoClaim","autoFuse"})do
                 options[key]=false;if hub.Controls[key]then hub.Controls[key]:Set(false,true)end
             end
+        else
+            resumeNativeStarAuto(context)
         end
         log:Append(resume and "Trial: ilha e posicao restauradas; farm retomado." or "Trial: retorno concluido, automacoes paradas.")
     end,
@@ -1366,17 +1435,6 @@ end
 local riftNextAttack, riftNextMove, riftNextClick = 0, 0, 0
 local riftTarget: any = nil
 local riftNextDismiss, riftCloseSeenAt = 0, nil
-local function invokeActivated(button)
-    if not button or typeof(getconnections) ~= "function" then return false end
-    local fired = false
-    for _, conn in ipairs(getconnections(button.Activated)) do
-        if type(conn.Function) == "function" then
-            pcall(conn.Function)
-            fired = true
-        end
-    end
-    return fired
-end
 local function dismissRiftReward(now)
     if now < riftNextDismiss then return end
     riftNextDismiss = now + 0.5
@@ -1537,7 +1595,8 @@ hub.Rift = createRiftController({
         local r = root()
         if insideRift() then return hub.LastOverworld end
         if not r then return nil end
-        return {World = player:GetAttribute("CurrentWorld") or 1, Position = r.CFrame, Options = table.clone(options)}
+        return {World = player:GetAttribute("CurrentWorld") or 1, Position = r.CFrame, Options = table.clone(options),
+            WasNativeStarAuto = player:GetAttribute("StarDropAutoOpen") == true}
     end,
     pause = pauseForRift,
     travel = function(worldId) send("Travel", worldId) end,
@@ -1586,6 +1645,8 @@ hub.Rift = createRiftController({
                 options[key] = false
                 if hub.Controls[key] then hub.Controls[key]:Set(false, true) end
             end
+        else
+            resumeNativeStarAuto(context)
         end
         log:Append(resume and "Rift: ilha e posicao restauradas; farm retomado." or "Rift: retorno concluido, automacoes paradas.")
     end,
