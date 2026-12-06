@@ -1,7 +1,7 @@
 -- Public standalone entry; rerunning replaces the previous hub.
 local STATE: any = nil
 -- Anime Brawlers Simulator | Real MCP | Rayfield Gen2
--- Place 117337409758030, observed version 3417.
+-- Place 117337409758030, observed version 3865.
 -- Run through Real. Re-running replaces the previous instance.
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -171,7 +171,10 @@ local function nativeSetting(tab, name, key, description)
         callback = function(v) send("SetSetting", key, v) end})
 end
 local stars, starNames, worldNames, worldIds = {}, {}, {}, {}
-local starParts = {"NamePlanetStarPart", "PlantTownStarPart", "WestwallStarPart", "VacuumWorldStarPart", "DistrictofFunStarPart"}
+local starParts = {
+    "NamePlanetStarPart", "PlantTownStarPart", "WestwallStarPart", "VacuumWorldStarPart",
+    "DistrictofFunStarPart", "TrackerAdviceStarPart", "GhoulMetropolisStarPart", "NoisyCityStarPart",
+}
 for wi, w in ipairs(config.Worlds) do
     local label = tostring(wi) .. " - " .. w.Name
     table.insert(worldNames, label)
@@ -179,7 +182,7 @@ for wi, w in ipairs(config.Worlds) do
     for _, g in ipairs(w.Gachas or {}) do
         -- DripStar uses a premium purchase flow, so it is not an auto-open destination.
         if g.Id ~= "DripStar" then
-            stars[g.Name] = {world = wi, id = g.Id, cost = g.Cost, map = w.MapName}
+            stars[g.Name] = {world = wi, id = g.Id, cost = g.Cost, map = w.MapName, triggerName = g.TriggerName}
             table.insert(starNames, g.Name)
         end
     end
@@ -188,7 +191,7 @@ local function starPart(star)
     if not star then return nil end
     local cached = star.part
     if cached and cached.Parent then return cached end
-    local name = starParts[star.world]
+    local name = star.triggerName or starParts[star.world]
     local v = name and workspace:FindFirstChild(name, true)
     if v and v:IsA("BasePart") then star.part = v; return v end
     return nil
@@ -994,7 +997,7 @@ toggle(questTab, "Aceitar missoes automaticamente", "autoQuest", "Solicita a pro
 toggle(questTab, "Coletar upgrades prontos", "autoClaim", "Resgata apenas marcos marcados como Ready pelo servidor.")
 button(questTab, "Aceitar missao desta ilha", function() send("AcceptIslandQuest", player:GetAttribute("CurrentWorld") or 1) end)
 button(questTab, "Ir ate o NPC de missoes", function()
-    local names = {"Savior of the Universe", "The Professor", "Division Commander", "Iyou", "Fireslayer"}
+    local names = {"Savior of the Universe", "The Professor", "Division Commander", "Iyou", "Fireslayer", "Dad", "Renmo", "Velocity Carriage"}
     local folder = workspace:FindFirstChild("NPC Quests")
     local npc = folder and folder:FindFirstChild(names[player:GetAttribute("CurrentWorld") or 1])
     if npc and npc:IsA("Model") then moveNear(npc:GetPivot().Position + Vector3.new(0, 0, 7), true) end
@@ -1174,23 +1177,36 @@ local function trialCombat(v,state)
     if not r then return "Trial: aguardando personagem" end
     local rt=workspace:FindFirstChild("TrialRuntime")
     local container=rt and rt:FindFirstChild(run)
+    local current=container and container:FindFirstChild(room==0 and "Lobby" or "Room"..room)
+    local geo=current and current:FindFirstChild("CriticalGeometry")
+    local floor=geo and geo:FindFirstChild("Floor")
+    local floorReady=floor and floor:IsA("BasePart") and floor.CanCollide
     local folder=workspace:FindFirstChild("LiveNPCs")
-    if not trialTarget or not trialTarget.Parent or not trialAlive(trialTarget,run,room) then
+    local hasAliveEnemy=false
+    if not trialTarget or not trialTarget.Parent or not trialAlive(trialTarget,run,room) or not range.CanSelect(player,trialTarget) then
         trialTarget=nil
-        local best=math.huge
+        local nearest=math.huge
         if folder then for _,n in ipairs(folder:GetChildren()) do
             if trialAlive(n,run,room) then
-                local hp=n:GetAttribute("Health") or math.huge
-                if hp<best then trialTarget=n;best=hp end
+                hasAliveEnemy=true
+                if range.CanSelect(player,n) then
+                    local dist=range.Distance(player,n)
+                    if dist<nearest then trialTarget=n;nearest=dist end
+                end
             end
         end end
+    else
+        hasAliveEnemy=true
     end
-    if trialTarget then
-        if v.Clock>=trialNextMove and range.Distance(player,trialTarget)>math.min(options.distance,10)+2 then
-            trialNextMove=v.Clock+0.75
-            moveNear(trialTarget:GetPivot().Position+Vector3.new(0,1,math.min(options.distance,10)),true)
+    if hasAliveEnemy then
+        if room>0 and floorReady then
+            local centerPos=floor.Position+Vector3.new(0,floor.Size.Y*0.5+4,0)
+            if v.Clock>=trialNextMove and (r.Position-centerPos).Magnitude>6 then
+                trialNextMove=v.Clock+0.75
+                moveNear(centerPos,true)
+            end
         end
-        if range.CanSelect(player,trialTarget) then
+        if trialTarget and range.CanSelect(player,trialTarget) then
             local combat=player:FindFirstChild("CombatTarget")
             if v.Clock>=trialNextAttack and (not combat or (combat :: any).Value~=trialTarget) then
                 trialNextAttack=v.Clock+0.75;send("AttackTarget",trialTarget)
@@ -1198,14 +1214,12 @@ local function trialCombat(v,state)
             if options.trialClick and v.Clock>=trialNextClick then
                 trialNextClick=v.Clock+1/math.clamp(options.cps,1,6);send("DPC")
             end
+            return "Sala "..tostring(room)..": "..trialTarget.Name.." | HP "..math.floor(trialTarget:GetAttribute("Health") or 0)
         end
-        return "Sala "..tostring(room)..": "..trialTarget.Name.." | HP "..math.floor(trialTarget:GetAttribute("Health") or 0)
+        return "Sala "..tostring(room)..": no centro, aguardando inimigo ao alcance"
     end
-    local current=container and container:FindFirstChild(room==0 and "Lobby" or "Room"..room)
-    local geo=current and current:FindFirstChild("CriticalGeometry")
     if not geo then return "Sala "..tostring(room)..": aguardando cenario" end
-    local floor=geo:FindFirstChild("Floor")
-    if not floor or not floor:IsA("BasePart") or not floor.CanCollide then return "Aguardando piso da trial" end
+    if not floorReady then return "Aguardando piso da trial" end
     local buttonPart=geo:FindFirstChild("TrialButton")
     if buttonPart and buttonPart:IsA("Model") then buttonPart=buttonPart.PrimaryPart or buttonPart:FindFirstChildWhichIsA("BasePart",true) end
     if buttonPart and buttonPart:IsA("BasePart") and not trialTouched[buttonPart] then
