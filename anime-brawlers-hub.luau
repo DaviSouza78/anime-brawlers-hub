@@ -34,6 +34,7 @@ local castleConfig = module("CastleConfig")
 local castleEntranceConfig = module("CastleEntranceConfig")
 local castleEntranceState: any = RS:WaitForChild("CastleEntranceState", 10)
 local castleRemote: any = remotes:WaitForChild("CastleAction", 10)
+local islandPortals = module("IslandPortals")
 local snapshot: any = remotes.GetSnapshot:InvokeServer()
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 local window = Rayfield:CreateWindow({
@@ -216,6 +217,38 @@ local function moveNear(position, teleport)
         h:MoveTo(position)
     end
     return true
+end
+local function travelTo(worldId)
+    local currentWorld = player:GetAttribute("CurrentWorld") or 1
+    if currentWorld ~= worldId then
+        local def = islandPortals and islandPortals.Get and islandPortals.Get(currentWorld)
+        local portal = def and islandPortals.Portal and islandPortals.Portal(def)
+        if not portal then
+            local folder = workspace:FindFirstChild("PortaisEntreIlhas")
+            local r = root()
+            if folder and r then
+                local bestDist = math.huge
+                for _, p in ipairs(folder:GetChildren()) do
+                    if p:IsA("BasePart") then
+                        local d = (r.Position - p.Position).Magnitude
+                        if d < bestDist then portal, bestDist = p, d end
+                    end
+                end
+            end
+        end
+        if portal and portal:IsA("BasePart") then
+            local r = root()
+            local maxDist = math.max(4, (tonumber(islandPortals and islandPortals.OpenDistance) or 9) - 1)
+            if r and (r.Position - portal.Position).Magnitude > maxDist then
+                moveNear(portal.Position + Vector3.new(0, 3, 0), true)
+                task.delay(0.25, function()
+                    if hub.Alive then send("Travel", worldId) end
+                end)
+                return
+            end
+        end
+    end
+    send("Travel", worldId)
 end
 local function isStarRolling()
     return player:GetAttribute("StarDropAutoOpen") == true
@@ -1397,18 +1430,17 @@ options.destination = worldNames[1]
 dropdown(travelTab, "Destino", "destination", worldNames)
 button(travelTab, "Viajar para ilha desbloqueada", function()
     local id = worldIds[options.destination]
-    if id and id <= (snapshot.World or 1) then send("Travel", id) else notify("Esta ilha ainda esta bloqueada.") end
-end, "Usa a viagem do jogo; eventuais requisitos continuam sendo verificados pelo servidor.")
+    if id and id <= (snapshot.World or 1) then travelTo(id) else notify("Esta ilha ainda esta bloqueada.") end
+end, "Usa a viagem do jogo (aproxima do portal da ilha se necessario).")
 button(travelTab, "Comprar desbloqueio da ilha selecionada", function()
     local id = worldIds[options.destination]
     if not id or id <= (snapshot.World or 1) then notify("A ilha ja esta desbloqueada."); return end
-    local portals = module("IslandPortals")
-    local def = portals.Get(id)
+    local def = islandPortals.Get(id)
     if id ~= (snapshot.World or 1) + 1 then notify("Desbloqueie a ilha anterior primeiro."); return end
     if not def or (snapshot.Yen or 0) < (def.UnlockCost or math.huge) then notify("Yen insuficiente."); return end
     send("BuyIsland", id)
 end, "Ao clicar, gasta Yen do jogo pelo preco do portal. Sem compra automatica.")
-button(travelTab, "Voltar a primeira ilha", function() send("Travel", 1) end)
+button(travelTab, "Voltar a primeira ilha", function() travelTo(1) end)
 
 local visualTab = window:CreateTab({name = "Desempenho"})
 for _, spec in ipairs({
@@ -1923,7 +1955,7 @@ hub.Trial=createTrialController({
             if exit and exit:IsA("BasePart") then moveNear(exit.Position+Vector3.new(0,3,0),true)
             elseif not result then return end
         end
-        send("Travel",context.World)
+        travelTo(context.World)
     end,
     restore=function(context)
         local r=root()
@@ -2127,7 +2159,7 @@ hub.Rift = createRiftController({
             WasNativeStarAuto = player:GetAttribute("StarDropAutoOpen") == true}
     end,
     pause = pauseForRift,
-    travel = function(worldId) send("Travel", worldId) end,
+    travel = function(worldId) travelTo(worldId) end,
     enter = function(worldId, riftId)
         local canvas = riftEntranceCanvas(worldId)
         if canvas then
@@ -2152,11 +2184,11 @@ hub.Rift = createRiftController({
                 riftRemote:FireServer("Leave", activeId)
             end
             if not hasResult then
-                send("Travel", context.World)
+                travelTo(context.World)
                 return
             end
         end
-        send("Travel", context.World)
+        travelTo(context.World)
     end,
     restore = function(context)
         local r = root()
@@ -2362,7 +2394,7 @@ hub.Castle = createCastleController({
     end,
     pause = pauseForCastle,
     clearStar = stepAwayFromStar,
-    travel = function(worldId) send("Travel", worldId) end,
+    travel = function(worldId) travelTo(worldId) end,
     standInRing = function()
         local center = castleEntranceState and castleEntranceState:GetAttribute("Center")
         if typeof(center) == "Vector3" then
@@ -2399,7 +2431,7 @@ hub.Castle = createCastleController({
         if insideCastle() and castleRemote and type(activeId) == "string" and activeId ~= "" then
             castleRemote:FireServer("Return", activeId)
         end
-        send("Travel", context.World)
+        travelTo(context.World)
     end,
     restore = function(context)
         local r = root()
