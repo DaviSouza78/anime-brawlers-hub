@@ -112,6 +112,7 @@ function hub.Cleanup()
     if hub.Trial then hub.Trial:Shutdown() end
     if hub.Rift then hub.Rift:Shutdown() end
     if hub.EndTrialTouch then hub.EndTrialTouch() end
+    if hub.AntiAFK then hub.AntiAFK.Close(); hub.AntiAFK = nil end
     hub.Alive = false
     for _, c in ipairs(connections) do c:Disconnect() end
     for h, speed in pairs(oldWalk) do if h.Parent then (h :: any).WalkSpeed = speed end end
@@ -1158,7 +1159,261 @@ visualTab:CreateSlider({name = "Campo de visao", range = {50, 110}, value = oldF
 toggle(visualTab, "Velocidade personalizada", "customWalk", "Ajuste local; o servidor pode limitar a movimentacao.")
 slider(visualTab, "Velocidade", "walk", 20, 60)
 
+local function startAntiAFK(onClosed)
+    local CoreGui = game:GetService("CoreGui")
+    local UserInputService = game:GetService("UserInputService")
+    local VirtualUser = game:GetService("VirtualUser")
+    local Config = {
+        HeartbeatInterval = 120,
+        ThemeColor = Color3.fromRGB(0, 170, 255),
+        SuccessColor = Color3.fromRGB(75, 255, 130),
+    }
+    local enabled = true
+    local minimized = false
+    local startedAt = os.time()
+    local afkConnections = {}
+
+    local function getGuiContainer()
+        if typeof(gethui) == "function" then
+            return gethui()
+        end
+        local ok, container = pcall(function() return CoreGui end)
+        return ok and container or player:WaitForChild("PlayerGui")
+    end
+
+    local function preventAFK()
+        if not enabled then return end
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.zero)
+        end)
+    end
+
+    local parent = getGuiContainer()
+    local existing = parent:FindFirstChild("AntiAFKHUD")
+    if existing then existing:Destroy() end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "AntiAFKHUD"
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = parent
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.fromOffset(260, 82)
+    mainFrame.Position = UDim2.new(1, -275, 0, 20)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+    mainFrame.BackgroundTransparency = 0.15
+    mainFrame.BorderSizePixel = 0
+    mainFrame.ClipsDescendants = true
+    mainFrame.Parent = screenGui
+
+    local mainCorner = Instance.new("UICorner")
+    mainCorner.CornerRadius = UDim.new(0, 10)
+    mainCorner.Parent = mainFrame
+
+    local mainStroke = Instance.new("UIStroke")
+    mainStroke.Thickness = 1.2
+    mainStroke.Color = Color3.fromRGB(50, 55, 70)
+    mainStroke.Transparency = 0.3
+    mainStroke.Parent = mainFrame
+
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 28)
+    header.BackgroundColor3 = Color3.fromRGB(28, 31, 40)
+    header.BackgroundTransparency = 0.2
+    header.BorderSizePixel = 0
+    header.Active = true
+    header.Parent = mainFrame
+
+    local headerCorner = Instance.new("UICorner")
+    headerCorner.CornerRadius = UDim.new(0, 10)
+    headerCorner.Parent = header
+
+    local indicator = Instance.new("Frame")
+    indicator.Size = UDim2.fromOffset(8, 8)
+    indicator.Position = UDim2.new(0, 12, 0.5, -4)
+    indicator.BackgroundColor3 = Config.SuccessColor
+    indicator.BorderSizePixel = 0
+    indicator.Parent = header
+
+    local indicatorCorner = Instance.new("UICorner")
+    indicatorCorner.CornerRadius = UDim.new(1, 0)
+    indicatorCorner.Parent = indicator
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -82, 1, 0)
+    title.Position = UDim2.fromOffset(28, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "Anti-AFK"
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 11
+    title.TextColor3 = Color3.fromRGB(240, 240, 245)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local function createHeaderButton(name, text, offset)
+        local btn = Instance.new("TextButton")
+        btn.Name = name
+        btn.Size = UDim2.fromOffset(20, 20)
+        btn.Position = UDim2.new(1, offset, 0.5, -10)
+        btn.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.TextColor3 = Color3.fromRGB(235, 235, 240)
+        btn.AutoButtonColor = true
+        btn.Parent = header
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 4)
+        corner.Parent = btn
+        return btn
+    end
+
+    local minimizeButton = createHeaderButton("MinimizeButton", "-", -50)
+    local closeButton = createHeaderButton("CloseButton", "X", -26)
+    closeButton.TextSize = 10
+
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Name = "Status"
+    statusLabel.Size = UDim2.new(1, -20, 0, 20)
+    statusLabel.Position = UDim2.fromOffset(10, 34)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Text = "Status: Ativo"
+    statusLabel.Font = Enum.Font.GothamMedium
+    statusLabel.TextSize = 11
+    statusLabel.TextColor3 = Color3.fromRGB(210, 215, 225)
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Parent = mainFrame
+
+    local timeLabel = Instance.new("TextLabel")
+    timeLabel.Name = "AFKTime"
+    timeLabel.Size = UDim2.new(1, -20, 0, 20)
+    timeLabel.Position = UDim2.fromOffset(10, 56)
+    timeLabel.BackgroundTransparency = 1
+    timeLabel.Text = "Tempo AFK: 00:00:00"
+    timeLabel.Font = Enum.Font.Gotham
+    timeLabel.TextSize = 10
+    timeLabel.TextColor3 = Color3.fromRGB(150, 155, 170)
+    timeLabel.TextXAlignment = Enum.TextXAlignment.Left
+    timeLabel.Parent = mainFrame
+
+    local dragging = false
+    local dragStart, frameStart
+
+    local function close(fromUI)
+        if not enabled then return end
+        enabled = false
+        for _, connection in ipairs(afkConnections) do
+            connection:Disconnect()
+        end
+        table.clear(afkConnections)
+        if screenGui and screenGui.Parent then
+            screenGui:Destroy()
+        end
+        if fromUI and onClosed then
+            onClosed()
+        end
+    end
+
+    table.insert(afkConnections, header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            frameStart = mainFrame.Position
+        end
+    end))
+
+    table.insert(afkConnections, UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            mainFrame.Position = UDim2.new(
+                frameStart.X.Scale,
+                frameStart.X.Offset + delta.X,
+                frameStart.Y.Scale,
+                frameStart.Y.Offset + delta.Y
+            )
+        end
+    end))
+
+    table.insert(afkConnections, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    table.insert(afkConnections, minimizeButton.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        statusLabel.Visible = not minimized
+        timeLabel.Visible = not minimized
+        minimizeButton.Text = minimized and "+" or "-"
+        mainFrame:TweenSize(
+            minimized and UDim2.fromOffset(260, 28) or UDim2.fromOffset(260, 82),
+            Enum.EasingDirection.Out,
+            Enum.EasingStyle.Quad,
+            0.2,
+            true
+        )
+    end))
+
+    table.insert(afkConnections, closeButton.MouseButton1Click:Connect(function()
+        close(true)
+    end))
+
+    table.insert(afkConnections, player.Idled:Connect(preventAFK))
+
+    task.spawn(function()
+        while enabled and hub.Alive do
+            task.wait(Config.HeartbeatInterval)
+            if enabled and hub.Alive then preventAFK() end
+        end
+    end)
+
+    task.spawn(function()
+        while enabled and hub.Alive and screenGui.Parent do
+            local elapsed = os.time() - startedAt
+            local hours = math.floor(elapsed / 3600)
+            local minutes = math.floor((elapsed % 3600) / 60)
+            local seconds = elapsed % 60
+            timeLabel.Text = string.format("Tempo AFK: %02d:%02d:%02d", hours, minutes, seconds)
+            task.wait(1)
+        end
+    end)
+
+    return {
+        Close = function() close(false) end,
+        IsRunning = function() return enabled end,
+    }
+end
+
 local utilTab = window:CreateTab({name = "Utilitarios"})
+local antiAfkControl: any = nil
+local function setAntiAfk(enabled)
+    if enabled then
+        if not hub.AntiAFK or not hub.AntiAFK.IsRunning() then
+            hub.AntiAFK = startAntiAFK(function()
+                setthreadidentity(8)
+                if antiAfkControl then antiAfkControl:Set(false, true) end
+            end)
+        end
+    else
+        if hub.AntiAFK then
+            hub.AntiAFK.Close()
+            hub.AntiAFK = nil
+        end
+    end
+end
+antiAfkControl = utilTab:CreateToggle({name = "Anti-AFK (HUD)", description = "Inicia automaticamente com o menu e evita desconexao por inatividade.",
+    value = true, flag = "ABR_antiAfk", forgetState = true, callback = setAntiAfk})
+hub.Controls.antiAfk = antiAfkControl
+setAntiAfk(true)
 local redeemCode = ""
 utilTab:CreateInput({name = "Codigo de recompensa", value = "", forgetState = true,
     callback = function(v) redeemCode = v end})
