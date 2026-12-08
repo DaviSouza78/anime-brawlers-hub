@@ -220,9 +220,17 @@ local function moveNear(position, teleport)
 end
 local function travelTo(worldId)
     local currentWorld = player:GetAttribute("CurrentWorld") or 1
-    if currentWorld ~= worldId then
-        local def = islandPortals and islandPortals.Get and islandPortals.Get(currentWorld)
-        local portal = def and islandPortals.Portal and islandPortals.Portal(def)
+    local inCastleShop = player:GetAttribute("VisibleIslandWorld") == (castleConfig and castleConfig.Region or 600)
+    if currentWorld ~= worldId or inCastleShop then
+        local portal = nil
+        if inCastleShop then
+            local castleMap = workspace:FindFirstChild(castleConfig and castleConfig.MapName or "Infinity Castle [MAP]")
+            portal = castleMap and castleMap:FindFirstChild("PortalLojaInfinityCastle", true)
+        end
+        if not portal then
+            local def = islandPortals and islandPortals.Get and islandPortals.Get(currentWorld)
+            portal = def and islandPortals.Portal and islandPortals.Portal(def)
+        end
         if not portal then
             local folder = workspace:FindFirstChild("PortaisEntreIlhas")
             local r = root()
@@ -241,7 +249,7 @@ local function travelTo(worldId)
             local maxDist = math.max(4, (tonumber(islandPortals and islandPortals.OpenDistance) or 9) - 1)
             if r and (r.Position - portal.Position).Magnitude > maxDist then
                 moveNear(portal.Position + Vector3.new(0, 3, 0), true)
-                task.delay(0.25, function()
+                task.delay(0.35, function()
                     if hub.Alive then send("Travel", worldId) end
                 end)
                 return
@@ -935,10 +943,10 @@ local function createCastleController(io)
         if self.Phase == "Returning" then
             self.Status = "Voltando do Castelo ao farm anterior"
             self.Deadline = self.Deadline or now + 60
-            if not inside and v.World == self.Context.World and not v.Loading then
+            if not inside and not v.InShop and v.World == self.Context.World and not v.Loading then
                 self.Phase = "Restoring"; self.RestoreAt = now + 1; self.StableAt = nil; self.NextRequest = 0
             elseif now >= self.NextRequest and (not self.ResultAt or now - self.ResultAt >= 1.5) then
-                self.NextRequest = now + 4
+                self.NextRequest = now + 3
                 io.exit(self.Context, self.RunId)
             end
             if now >= self.Deadline and self.Phase == "Returning" then
@@ -948,7 +956,7 @@ local function createCastleController(io)
         end
         if self.Phase == "Restoring" then
             self.Status = "Restaurando posicao e farm"
-            if inside or v.World ~= self.Context.World then
+            if inside or v.InShop or v.World ~= self.Context.World then
                 self.Phase = "Returning"; self.NextRequest = 0; self.Deadline = nil; return
             end
             if v.Dead or v.Loading or now < self.RestoreAt then return end
@@ -2278,6 +2286,7 @@ local function castleView(now)
         StartsAt = castleEntranceState and castleEntranceState:GetAttribute("StartsAt") or 0,
         Active = player:GetAttribute("ActiveCastleId"),
         CastlePhase = player:GetAttribute("CastlePhase"),
+        InShop = player:GetAttribute("VisibleIslandWorld") == (castleConfig.Region or 600),
         World = player:GetAttribute("CurrentWorld") or 1,
         UnlockedWorld = snapshot.World or 1,
         Loading = player:GetAttribute("InitialLoading") == true or transitioning,
@@ -2430,6 +2439,7 @@ hub.Castle = createCastleController({
         local activeId = player:GetAttribute("ActiveCastleId") or runId
         if insideCastle() and castleRemote and type(activeId) == "string" and activeId ~= "" then
             castleRemote:FireServer("Return", activeId)
+            return
         end
         travelTo(context.World)
     end,
