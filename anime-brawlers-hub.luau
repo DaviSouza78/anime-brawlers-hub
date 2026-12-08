@@ -59,7 +59,7 @@ local options: any = {
     autoTrial = false, trialLead = 5, trialClick = true,
     autoRift = false, riftClick = true, riftPriority = "Minions primeiro", riftWorlds = {},
     autoCastle = false, castleLead = 60, castleClick = true, castlePriority = "Menor vida",
-    castleCardMode = "Foco em Dano", castleMaxWave = 0,
+    castleCardMode = "Foco em Dano", castleMaxWave = 0, castleAutoReturn = true,
     autoFuse = false, fuseTarget = nil, fuseRarities = {}, fuseShinyRarities = {},
     fuseBatch = 20, fuseInterval = 5,
 }
@@ -746,7 +746,8 @@ end
 local function createCastleController(io)
     local c: any = {Phase = "Idle", Status = "Desligado", Context = nil, Data = nil,
         Attempted = nil, PendingCycle = nil, RetryAt = 0, NextRequest = 0, Requested = false,
-        Resume = true, RunId = nil, Closed = false, LastCardSerial = nil, WaitingStar = false}
+        Resume = true, RunId = nil, Closed = false, LastCardSerial = nil, WaitingStar = false,
+        PositionedInRing = false, RingGraceEnd = nil}
     function c:IsBusy() return self.Phase ~= "Idle" end
     function c:Request() self.Requested = true end
     function c:OnEvent(kind, payload)
@@ -825,16 +826,18 @@ local function createCastleController(io)
             self.PendingCycle = startsAt > 0 and startsAt or nil
             if inside then self.Attempted = self.PendingCycle or self.Attempted end
             self.Resume = true; self.Requested = false; self.WaitingStar = false
+            self.PositionedInRing = false; self.RingGraceEnd = nil
             self.Deadline = now + 45; self.NextRequest = 0; self.EmptySince = nil
             self.ReturnWarning = nil; self.ResultAt = nil
+            if io.resetArena then io.resetArena() end
             if inside then
                 self.Phase = "Running"
                 io.sync()
-            elseif v.World ~= (v.IslandWorld or 5) then
+            elseif v.World ~= (v.IslandWorld or 5) or v.InShop then
                 self.Phase = "Traveling"
             else
                 self.Phase = "WaitingRing"
-                self.Deadline = math.max(now + 45, now + math.max(0, startsAt - v.Time) + 25)
+                self.Deadline = math.max(now + 45, now + math.max(0, startsAt - v.Time) + 35)
             end
             io.pause()
             io.log("Castle: farm pausado; retorno salvo na ilha " .. tostring(context.World))
@@ -844,8 +847,10 @@ local function createCastleController(io)
                 self.RunId = v.Active
                 self.Attempted = self.PendingCycle or self.Attempted
                 self.Phase = "Running"; self.EmptySince = nil; self.WaitingStar = false
+                if io.resetArena then io.resetArena() end
                 io.sync()
-            elseif not countdownOpen then
+                io.log("Castle iniciado: " .. tostring(v.Active))
+            elseif not countdownOpen and not v.Blackout then
                 io.log("Castle: contagem encerrou durante a viagem; restaurando farm")
                 self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
             elseif v.StarRolling then
@@ -855,9 +860,10 @@ local function createCastleController(io)
                     self.NextRequest = now + 1
                     if io.clearStar then io.clearStar() end
                 end
-            elseif v.World == (v.IslandWorld or 5) and not v.Loading then
+            elseif v.World == (v.IslandWorld or 5) and not v.InShop and not v.Loading then
                 self.Phase = "WaitingRing"; self.NextRequest = 0; self.WaitingStar = false
-                self.Deadline = math.max(now + 45, now + math.max(0, startsAt - v.Time) + 25)
+                self.PositionedInRing = false; self.RingGraceEnd = nil
+                self.Deadline = math.max(now + 45, now + math.max(0, startsAt - v.Time) + 35)
             elseif now >= self.Deadline then
                 io.log("Castle: viagem nao confirmada; restaurando farm")
                 self.RetryAt = now + 5
@@ -873,32 +879,45 @@ local function createCastleController(io)
         end
         if self.Phase == "WaitingRing" then
             local rem = math.max(0, math.ceil(startsAt - v.Time))
-            self.Status = "No circulo do Castelo (" .. formatDuration(rem) .. ")"
+            self.Status = v.Blackout and "Teleportando para o Castelo Infinito..."
+                or ("No circulo do Castelo (" .. formatDuration(rem) .. ")")
             if inside then
                 self.RunId = v.Active
                 self.Attempted = self.PendingCycle or self.Attempted
-                self.Phase = "Running"; self.EmptySince = nil
+                self.Phase = "Running"; self.EmptySince = nil; self.RingGraceEnd = nil
+                if io.resetArena then io.resetArena() end
                 io.sync()
                 io.log("Castle iniciado: " .. tostring(v.Active))
+            elseif v.Blackout or v.InShop then
+                -- Server is playing the chord / teleporting into Infinity Castle; never touch CFrame here.
+                self.RingGraceEnd = self.RingGraceEnd or (now + 30)
+                if now >= self.RingGraceEnd then
+                    io.log("Castle: carregamento excedeu o limite; restaurando farm")
+                    self.RetryAt = now + 5
+                    self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+                end
             elseif v.World ~= (v.IslandWorld or 5) then
                 self.Phase = "Traveling"; self.Deadline = now + 30; self.NextRequest = 0
-            elseif not countdownOpen and now >= (self.RingGraceEnd or (now + 10)) then
-                io.log("Castle: entrada nao confirmada; restaurando farm")
-                self.RetryAt = now + 5
-                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+            elseif not countdownOpen then
+                self.RingGraceEnd = self.RingGraceEnd or (now + 15)
+                if now >= self.RingGraceEnd then
+                    io.log("Castle: entrada nao confirmada; restaurando farm")
+                    self.RetryAt = now + 5
+                    self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
+                end
             elseif now >= self.Deadline then
                 io.log("Castle: tempo limite no circulo atingido; restaurando farm")
                 self.RetryAt = now + 5
                 self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
             else
-                if not countdownOpen then
-                    self.RingGraceEnd = self.RingGraceEnd or (now + 10)
-                else
-                    self.RingGraceEnd = nil
-                end
-                if now >= self.NextRequest then
-                    self.NextRequest = now + 1.5
-                    io.standInRing()
+                self.RingGraceEnd = nil
+                -- Only position inside the ring while safely before the chord (> 3s left), never during teleport.
+                if (startsAt - v.Time) > 3 and now >= self.NextRequest then
+                    self.NextRequest = now + 2
+                    if not self.PositionedInRing or not io.inRing() then
+                        io.standInRing()
+                        self.PositionedInRing = true
+                    end
                 end
             end
         end
@@ -907,24 +926,29 @@ local function createCastleController(io)
             local data = self.Data
             local serverPhase = (data and data.Phase) or v.CastlePhase
             local completed = (data and tonumber(data.Completed)) or 0
-            if not inside or serverPhase == "OVER" then
-                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
-                self.ResultAt = now
+            local runOver = serverPhase == "OVER"
+            if not inside and not runOver then
+                self.EmptySince = self.EmptySince or now
+            else
+                self.EmptySince = nil
+            end
+            local leftCastle = runOver or (self.EmptySince ~= nil and now - self.EmptySince >= 2)
+            local reachedGoal = v.MaxWave > 0 and completed >= v.MaxWave and serverPhase ~= "ACTIVE"
+            if leftCastle or reachedGoal then
+                self.Deadline = nil; self.NextRequest = 0; self.ResultAt = now
                 io.pause()
-                if data then
+                if reachedGoal then
+                    io.log("Castle: meta de " .. tostring(v.MaxWave) .. " waves atingida; saindo.")
+                elseif data then
                     io.log("Castle encerrado: Wave " .. tostring(data.Wave or 0)
                         .. " | Completas: " .. tostring(completed)
                         .. " | Coins: " .. tostring(data.Coins or 0))
                 else
                     io.log("Castle encerrado")
                 end
-            elseif v.MaxWave > 0 and completed >= v.MaxWave and serverPhase ~= "ACTIVE" then
-                io.log("Castle: meta de " .. tostring(v.MaxWave) .. " waves atingida; saindo.")
-                self.Phase = "Returning"; self.Deadline = nil; self.NextRequest = 0
-                self.ResultAt = now
-                io.pause()
-            elseif v.Dead or v.Loading then
-                self.Status = "Castle: aguardando personagem"
+                self.Phase = v.AutoReturn and "Returning" or "ToShop"
+            elseif v.Dead or v.Loading or v.Blackout then
+                self.Status = "Castle: aguardando arena / personagem"
             elseif serverPhase == "CHOOSING" and data and type(data.Offer) == "table" then
                 self.Status = "Wave " .. tostring(data.Wave or 0) .. ": escolhendo carta"
                 if data.Serial ~= self.LastCardSerial then
@@ -934,10 +958,29 @@ local function createCastleController(io)
                         self.Status = "Carta escolhida: " .. tostring(picked)
                     end
                 end
-            elseif serverPhase == "ACTIVE" or not serverPhase then
+            elseif serverPhase == "ACTIVE" then
                 self.Status = io.combat(v, data) or ("Castle Wave " .. tostring(data and data.Wave or 1))
             else
-                self.Status = "Castle: " .. tostring(serverPhase) .. " (Wave " .. tostring(data and data.Wave or 0) .. ")"
+                self.Status = "Castle: aguardando wave (" .. tostring(serverPhase or "inicio") .. ")"
+            end
+        end
+        if self.Phase == "ToShop" then
+            self.Status = "Indo para a Loja do Castelo"
+            self.Deadline = self.Deadline or now + 30
+            if not inside then
+                local context = self.Context
+                self.Context = nil; self.Phase = "Idle"; self.RunId = nil; self.Data = nil
+                self.ReturnWarning = nil; self.ResultAt = nil; self.EmptySince = nil
+                self.LastCardSerial = nil; self.RingGraceEnd = nil; self.PositionedInRing = false
+                if io.stayInShop then io.stayInShop(context) end
+                self.Status = "Na Loja do Castelo (retorno automatico desligado)"
+            elseif now >= self.NextRequest and (not self.ResultAt or now - self.ResultAt >= 1.5) then
+                self.NextRequest = now + 2.5
+                if io.leaveToShop then io.leaveToShop(self.RunId) end
+            end
+            if now >= self.Deadline and self.Phase == "ToShop" then
+                self.Phase = "Idle"; self.Context = nil
+                self.Status = "Saida para loja nao confirmada"
             end
         end
         if self.Phase == "Returning" then
@@ -966,7 +1009,7 @@ local function createCastleController(io)
                     local context = self.Context
                     self.Context = nil; self.Phase = "Idle"; self.RunId = nil; self.Data = nil
                     self.ReturnWarning = nil; self.ResultAt = nil; self.EmptySince = nil
-                    self.LastCardSerial = nil; self.RingGraceEnd = nil
+                    self.LastCardSerial = nil; self.RingGraceEnd = nil; self.PositionedInRing = false
                     io.resume(context, self.Resume)
                     self.Status = self.Resume and "Farm anterior retomado" or "Parado pelo usuario"
                 end
@@ -1075,7 +1118,8 @@ end)
 riftTab:CreateText({name = "Retorno automatico", text = "As opcoes do farm e auto open ficam preservadas. A automacao aguarda a tela de recompensa do Rift, volta a ilha e a posicao salvas e retoma o que estava ligado. Requer a ilha do Rift desbloqueada. F8 cancela a retomada."})
 
 local castleTab = window:CreateTab({name = "Auto Inf Castle"})
-toggle(castleTab, "Entrar e farmar Castelo Infinito automaticamente", "autoCastle", "Viaja para a Ilha 5 quando o circulo da Nanimi abre (minuto :20), combate no centro, escolhe cartas e retorna ao farm anterior.")
+toggle(castleTab, "Entrar e farmar Castelo Infinito automaticamente", "autoCastle", "Viaja para a Ilha 5 quando o circulo da Nanimi abre (minuto :20), combate na arena, escolhe cartas e gerencia o retorno.")
+toggle(castleTab, "Retornar automaticamente ao farm apos o Castelo", "castleAutoReturn", "Desligue para permanecer na Loja do Castelo ao terminar a run e comprar itens livremente.")
 slider(castleTab, "Antecedencia para ir ao circulo (s)", "castleLead", 10, 120, 5)
 dropdown(castleTab, "Prioridade de alvo no Castelo", "castlePriority", {"Menor vida", "Mais proximo", "Boss primeiro", "Shield/Tank primeiro"})
 dropdown(castleTab, "Escolha automatica de cartas", "castleCardMode", {"Foco em Dano", "Foco em Moedas", "Equilibrado", "Manual (nao escolher)"})
@@ -1084,11 +1128,23 @@ toggle(castleTab, "Cliques de dano durante o Castelo", "castleClick", "Usa o lim
 local castleText = castleTab:CreateText({name = "Castelo ao vivo", text = "Desligado"})
 button(castleTab, "Ir para o circulo do Castelo agora", function() if hub.Castle then hub.Castle:Request() end end,
     "Se a contagem do Castelo estiver ativa, pausa o farm, vai para a Ilha 5 e fica no circulo da Nanimi.")
-button(castleTab, "Sair do Castelo e retomar farm", function()
-    options.autoCastle = false; hub.Controls.autoCastle:Set(false, true)
-    if hub.Castle then hub.Castle:Cancel(true) end
-end)
-castleTab:CreateText({name = "Dicas do Castelo Infinito", text = "Abre toda hora no minuto :20 na Ilha 5 (Fun District). O modo 'Foco em Dano' prioriza dano/velocidade e evita cartas que inflam demais o HP dos inimigos; 'Foco em Moedas' maximiza Infinite Coins. Defina 'Sair ao completar wave' em 20 para farmar o drop do Tape Demon e voltar logo."})
+button(castleTab, "Sair do Castelo / Loja e voltar ao farm", function()
+    if hub.Castle and hub.Castle:IsBusy() then
+        options.autoCastle = false; hub.Controls.autoCastle:Set(false, true)
+        hub.Castle:Cancel(true)
+    elseif hub.LastCastleReturn then
+        local ctx = hub.LastCastleReturn
+        hub.Castle.Context = ctx
+        hub.Castle.Resume = true
+        hub.Castle.Phase = "Returning"
+        hub.Castle.Deadline = nil
+        hub.Castle.NextRequest = 0
+        log:Append("Castle: voltando da Loja para a ilha " .. tostring(ctx.World) .. "...")
+    else
+        notify("Nenhum farm anterior salvo. Use a aba Ilhas para viajar.")
+    end
+end, "Sai do Castelo ou da Loja do Castelo (pelo portal da loja) e volta para sua ilha e posicao salvas.")
+castleTab:CreateText({name = "Dicas do Castelo Infinito", text = "Abre toda hora no minuto :20 na Ilha 5 (Fun District). Desligue 'Retornar automaticamente' se quiser ficar na Loja do Castelo ao terminar a run para comprar itens, e clique em 'Sair do Castelo / Loja e voltar ao farm' quando terminar."})
 
 local openTab = window:CreateTab({name = "Auto Open"})
 toggle(openTab, "Abrir estrelas automaticamente", "autoOpen", "Aguarda saldo, espaco e o fim da animacao antes da proxima abertura.")
@@ -2271,6 +2327,13 @@ local function scoreCastleCard(cardId, mode)
 end
 local castleNextAttack, castleNextMove, castleNextClick = 0, 0, 0
 local castleTarget: any = nil
+local castleArenaOrigin: Vector3? = nil
+local function isCastleBlackout()
+    local pg = player:FindFirstChild("PlayerGui")
+    local gui = pg and pg:FindFirstChild("CastleEntranceBlackout")
+    local blackout = gui and gui:FindFirstChild("Blackout")
+    return blackout ~= nil and blackout:IsA("GuiObject") and blackout.Visible == true
+end
 local function castleView(now)
     local transitionUI = player.PlayerGui:FindFirstChild("IslandTransitionUI")
     local transitionPhase = transitionUI and transitionUI:GetAttribute("Phase")
@@ -2279,6 +2342,7 @@ local function castleView(now)
         Clock = now,
         Time = workspace:GetServerTimeNow(),
         Enabled = options.autoCastle,
+        AutoReturn = options.castleAutoReturn == true,
         Lead = options.castleLead or 60,
         MaxWave = options.castleMaxWave or 0,
         IslandWorld = castleEntranceConfig.IslandWorld or 5,
@@ -2287,6 +2351,7 @@ local function castleView(now)
         Active = player:GetAttribute("ActiveCastleId"),
         CastlePhase = player:GetAttribute("CastlePhase"),
         InShop = player:GetAttribute("VisibleIslandWorld") == (castleConfig.Region or 600),
+        Blackout = isCastleBlackout(),
         World = player:GetAttribute("CurrentWorld") or 1,
         UnlockedWorld = snapshot.World or 1,
         Loading = player:GetAttribute("InitialLoading") == true or transitioning,
@@ -2307,25 +2372,16 @@ local function castleAlive(n, run)
         and n:GetAttribute("Defeated") ~= true
         and not n:GetAttribute("RaidInvulnerable")
 end
-local function castleArenaCenter(run)
-    local rt = workspace:FindFirstChild("CastleRuntime")
-    local container = rt and run and rt:FindFirstChild(run)
-    if not container then return nil end
-    local spawner = container:FindFirstChild(castleConfig.PlayerSpawnerName or "player spawner", true)
-    if spawner and spawner:IsA("BasePart") then
-        return spawner.Position + Vector3.new(0, spawner.Size.Y * 0.5 + 3, 0)
-    elseif spawner and spawner:IsA("Model") then
-        return spawner:GetPivot().Position + Vector3.new(0, 3, 0)
-    end
-    return nil
-end
 local function castleCombat(v, data)
     local run = v.Active
     local r = root()
     if not r then return "Castle: aguardando personagem" end
+    -- Record the server-spawned arena position once ACTIVE so we never teleport out of arena bounds.
+    if not castleArenaOrigin then
+        castleArenaOrigin = r.Position
+    end
     local folder = workspace:FindFirstChild("LiveNPCs")
     local priority = options.castlePriority or "Menor vida"
-    local centerPos = castleArenaCenter(run)
     local hasAliveEnemy = false
     if not castleTarget or not castleTarget.Parent or not castleAlive(castleTarget, run) then
         castleTarget = nil
@@ -2358,34 +2414,36 @@ local function castleCombat(v, data)
         hasAliveEnemy = true
     end
     if hasAliveEnemy and castleTarget then
-        if not range.CanSelect(player, castleTarget) then
-            if v.Clock >= castleNextMove then
+        -- Only move if target is genuinely compatible (CastlePhase == ACTIVE) AND beyond selection range.
+        if range.Compatible(player, castleTarget) then
+            local dist = range.Distance(player, castleTarget)
+            if dist > range.Selection() - 8 and v.Clock >= castleNextMove then
                 castleNextMove = v.Clock + 0.75
                 moveNear(castleTarget:GetPivot().Position + Vector3.new(0, 1, math.min(options.distance, 12)), true)
+            elseif castleArenaOrigin and v.Clock >= castleNextMove and (r.Position - castleArenaOrigin).Magnitude > 14 then
+                if (castleArenaOrigin - castleTarget:GetPivot().Position).Magnitude <= range.Selection() - 10 then
+                    castleNextMove = v.Clock + 0.75
+                    moveNear(castleArenaOrigin, true)
+                end
             end
-        elseif centerPos and v.Clock >= castleNextMove and (r.Position - centerPos).Magnitude > 14 then
-            if (centerPos - castleTarget:GetPivot().Position).Magnitude <= range.Selection() - 8 then
-                castleNextMove = v.Clock + 0.75
-                moveNear(centerPos, true)
-            end
-        end
-        if range.CanSelect(player, castleTarget) then
-            local combat = player:FindFirstChild("CombatTarget")
-            if v.Clock >= castleNextAttack and (not combat or (combat :: any).Value ~= castleTarget) then
-                castleNextAttack = v.Clock + 0.75
-                send("AttackTarget", castleTarget)
-            end
-            if options.castleClick and v.Clock >= castleNextClick then
-                castleNextClick = v.Clock + 1 / math.clamp(options.cps, 1, 6)
-                send("DPC")
+            if range.CanSelect(player, castleTarget) then
+                local combat = player:FindFirstChild("CombatTarget")
+                if v.Clock >= castleNextAttack and (not combat or (combat :: any).Value ~= castleTarget) then
+                    castleNextAttack = v.Clock + 0.75
+                    send("AttackTarget", castleTarget)
+                end
+                if options.castleClick and v.Clock >= castleNextClick then
+                    castleNextClick = v.Clock + 1 / math.clamp(options.cps, 1, 6)
+                    send("DPC")
+                end
             end
         end
         return "Wave " .. tostring(data and data.Wave or 1) .. ": " .. castleTarget.Name
             .. " | HP " .. formatCompactHp(castleTarget:GetAttribute("Health") or 0)
     end
-    if centerPos and v.Clock >= castleNextMove and (r.Position - centerPos).Magnitude > 10 then
+    if castleArenaOrigin and v.Clock >= castleNextMove and (r.Position - castleArenaOrigin).Magnitude > 10 then
         castleNextMove = v.Clock + 1
-        moveNear(centerPos, true)
+        moveNear(castleArenaOrigin, true)
     end
     return "Wave " .. tostring(data and data.Wave or 1) .. ": aguardando inimigos"
 end
@@ -2403,14 +2461,20 @@ hub.Castle = createCastleController({
     end,
     pause = pauseForCastle,
     clearStar = stepAwayFromStar,
+    resetArena = function() castleArenaOrigin = nil; castleTarget = nil end,
     travel = function(worldId) travelTo(worldId) end,
+    inRing = function()
+        local center = castleEntranceState and castleEntranceState:GetAttribute("Center")
+        local r = root()
+        if typeof(center) ~= "Vector3" or not r then return false end
+        local d = r.Position - center
+        return Vector2.new(d.X, d.Z).Magnitude <= (castleEntranceConfig.Radius or 30) - 4
+            and math.abs(d.Y) <= (castleEntranceConfig.HeightTolerance or 10)
+    end,
     standInRing = function()
         local center = castleEntranceState and castleEntranceState:GetAttribute("Center")
         if typeof(center) == "Vector3" then
-            local r = root()
-            if r and (r.Position - center).Magnitude > 8 then
-                moveNear(center + Vector3.new(0, 3, 0), true)
-            end
+            moveNear(center + Vector3.new(0, 3, 0), true)
         end
     end,
     sync = function()
@@ -2435,6 +2499,16 @@ hub.Castle = createCastleController({
         end
         return nil
     end,
+    leaveToShop = function(runId)
+        local activeId = player:GetAttribute("ActiveCastleId") or runId
+        if insideCastle() and castleRemote and type(activeId) == "string" and activeId ~= "" then
+            castleRemote:FireServer("Return", activeId)
+        end
+    end,
+    stayInShop = function(context)
+        castleTarget = nil; castleArenaOrigin = nil; hub.Target = nil; hub.LastCastleReturn = context
+        log:Append("Castle: na Loja do Castelo (retorno automatico desligado). Use o botao para voltar ao farm.")
+    end,
     exit = function(context, runId)
         local activeId = player:GetAttribute("ActiveCastleId") or runId
         if insideCastle() and castleRemote and type(activeId) == "string" and activeId ~= "" then
@@ -2452,7 +2526,7 @@ hub.Castle = createCastleController({
         return r and (r.Position - context.Position.Position).Magnitude < 8
     end,
     resume = function(context, resume)
-        castleTarget = nil; hub.Target = nil; hub.LastCastleReturn = context
+        castleTarget = nil; castleArenaOrigin = nil; hub.Target = nil; hub.LastCastleReturn = context
         if not resume then
             for _, key in ipairs({"farm", "autoAttack", "click", "autoOpen", "autoQuest", "autoEquip", "autoClaim", "autoFuse"}) do
                 options[key] = false
